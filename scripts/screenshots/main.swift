@@ -42,6 +42,7 @@ final class ScreenshotStore: ClipStoring {
     func insert(_ raw: RawClip, maxDataBytes: Int, parentID: Int64) -> ClipItem? { nil }
     func setPinned(_ id: Int64, _ pinned: Bool) {}
     func markPasted(id: Int64, at date: Date) {}
+    func markPasted(ids: [Int64], at date: Date, moveToTop: Bool) {}
     func setNoDelete(_ id: Int64, _ noDelete: Bool) {}
     func moveClip(_ id: Int64, _ direction: ClipStore.ClipMove) {}
     func delete(id: Int64) {}

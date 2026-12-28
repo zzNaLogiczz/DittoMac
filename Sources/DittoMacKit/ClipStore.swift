@@ -845,11 +845,25 @@ public final class ClipStore: ClipStoring {
     }
 
     public func markPasted(id: Int64, at date: Date) {
-        _ = queue.sync {
-            run("UPDATE clips SET last_paste_at = ? WHERE id = ?", bind: {
-                sqlite3_bind_double($0, 1, date.timeIntervalSince1970)
-                sqlite3_bind_int64($0, 2, id)
-            })
+        markPasted(ids: [id], at: date, moveToTop: false)
+    }
+
+    /// 批量标记已粘贴。moveToTop = 同时移到最前(原版 UpdateTimeOnPaste,默认开;
+    /// ProcessPaste.cpp MarkAsPastedThread:clipOrder = 当前最大 + 1),多条保持原有先后。
+    /// 两列合成一条 UPDATE:行内含 blob,分两次写会把大图整行重写两遍
+    public func markPasted(ids: [Int64], at date: Date, moveToTop: Bool) {
+        // 逐条取"当前最大"往上叠,后处理的更靠前 → 最新在上时须从末条开始
+        let ordered = DittoSettings.orderLatestOnTop() ? ids.reversed() : ids
+        let sql = moveToTop
+            ? "UPDATE clips SET last_paste_at = ?1, created_at = MAX(?1, (SELECT MAX(created_at) FROM clips) + 0.001) WHERE id = ?2"
+            : "UPDATE clips SET last_paste_at = ?1 WHERE id = ?2"
+        queue.sync {
+            for id in ordered {
+                _ = run(sql, bind: {
+                    sqlite3_bind_double($0, 1, date.timeIntervalSince1970)
+                    sqlite3_bind_int64($0, 2, id)
+                })
+            }
         }
     }
 

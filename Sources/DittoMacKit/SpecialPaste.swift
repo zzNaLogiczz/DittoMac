@@ -32,7 +32,7 @@ public enum SpecialPaste {
         /// Paste as Image:只保留图片表示
         case pasteAsImage
         // Multiple Images Horizontally/Vertically 走 composeImages(多选合成);
-        // "粘贴不改剪贴顺序"不是变换,由粘贴方跳过 markPasted 实现
+        // "粘贴不改剪贴顺序"不是变换,由粘贴方以 markPasted(moveToTop: false) 实现
     }
 
     /// 对 payload 施加变换,返回变换后的新 payload(RawClip 是值类型,入参不会被改动)。
@@ -45,13 +45,12 @@ public enum SpecialPaste {
             return imgOnly.imageData != nil ? imgOnly : payload
         }
         guard let text = payload.text, !text.isEmpty else { return payload }
-        var out = payload
+        // 只带变换后的文本:RTF/HTML/附加格式里还是原文,一起写回时富文本应用会优先取它们,
+        // 等于变换没生效
+        var out = RawClip(text: text, appName: payload.appName)
         switch transform {
         case .plainTextOnly:
-            // 只保留 text;appName 等元数据不动
-            out.rtfData = nil
-            out.htmlData = nil
-            out.imageData = nil
+            break
         case .upperCase:
             out.text = text.uppercased()
         case .lowerCase:
@@ -89,6 +88,22 @@ public enum SpecialPaste {
             break   // 前置 guard 已单独处理
         }
         return out
+    }
+
+    /// 多选合并成一次粘贴/复制(原版 CClipIDs::Render 的聚合):文件条目合并路径,
+    /// 其余按顺序拼接文本;没有可合并的内容(如全是图片)→ 取第一条
+    public static func combine(_ payloads: [RawClip]) -> RawClip? {
+        guard payloads.count > 1 else { return payloads.first }
+        let paths = payloads.map { $0.filePaths ?? [] }
+        if paths.allSatisfy({ !$0.isEmpty }) {
+            return RawClip(filePaths: paths.flatMap { $0 })
+        }
+        let texts = payloads.compactMap { clip -> String? in
+            if let text = clip.text, !text.isEmpty { return text }
+            guard let files = clip.filePaths, !files.isEmpty else { return nil }
+            return files.joined(separator: "\n")
+        }
+        return texts.isEmpty ? payloads.first : RawClip(text: texts.joined(separator: "\n"))
     }
 
     // MARK: - 私有实现

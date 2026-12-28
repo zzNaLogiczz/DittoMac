@@ -344,8 +344,35 @@ final class ClipStoreTests: XCTestCase {
         XCTAssertEqual(store.payload(id: item.id)?.filePaths?.count, 2)
     }
 
+    /// 粘贴后移到最前(原版 UpdateTimeOnPaste);多条保持先后;置顶条目不受影响
+    func testMarkPastedMovesToTop() {
+        let clips = ["a", "b", "c", "d", "e"].compactMap { store.insert(textClip($0), maxDataBytes: 20 << 20) }
+        let id = Dictionary(uniqueKeysWithValues: clips.map { ($0.text ?? "", $0.id) })
+        func order() -> [String] { store.recent(limit: 10).compactMap(\.text) }
+        XCTAssertEqual(order(), ["e", "d", "c", "b", "a"])
+
+        store.markPasted(ids: [id["b"]!], at: Date(), moveToTop: true)
+        XCTAssertEqual(order(), ["b", "e", "d", "c", "a"])
+
+        store.markPasted(ids: [id["d"]!, id["a"]!], at: Date(), moveToTop: true)
+        XCTAssertEqual(order(), ["d", "a", "b", "e", "c"], "多选粘贴保持列表中的先后")
+
+        store.markPasted(ids: [id["c"]!], at: Date(timeIntervalSince1970: 1000), moveToTop: true)
+        XCTAssertEqual(order().first, "c", "系统时间回拨也要排到最前")
+
+        let before = order()
+        store.markPasted(ids: [id["e"]!], at: Date(), moveToTop: false)
+        XCTAssertEqual(order(), before, "粘贴不改剪贴顺序")
+        XCTAssertNotNil(store.item(id: id["e"]!)?.lastPasteAt, "不移动也要记录使用时间")
+
+        store.setPinned(id["a"]!, true)
+        store.markPasted(ids: [id["e"]!], at: Date(), moveToTop: true)
+        XCTAssertEqual(Array(order().prefix(2)), ["a", "e"], "置顶条目仍在最前")
+    }
+
     static var registrations: [(String, (ClipStoreTests) -> Void)] {
         [
+            ("testMarkPastedMovesToTop", { $0.testMarkPastedMovesToTop() }),
             ("testInsertAndRecent", { $0.testInsertAndRecent() }),
             ("testDedupBumpsTimestamp", { $0.testDedupBumpsTimestamp() }),
             ("testMultiFormatPayloadRoundtrip", { $0.testMultiFormatPayloadRoundtrip() }),

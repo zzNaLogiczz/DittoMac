@@ -86,7 +86,7 @@ public enum PanelAccels {
         .properties: [combo(36, option)],                         // ⌥Enter
         .fullDescription: [combo(99, 0)],                         // F3
         .deleteSelected: [combo(117, 0), combo(51, 0)],           // Delete / Backspace
-        .selectAll: [combo(1, cmd)],                              // ⌘A
+        .selectAll: [combo(0, cmd)],                              // ⌘A(0='A'键,1='S'键)
         .copySelection: [combo(8, cmd)],                          // ⌘C
         .refresh: [combo(96, 0)],                                 // F5
         .clearFilter: [combo(8, option)],                         // ⌥C

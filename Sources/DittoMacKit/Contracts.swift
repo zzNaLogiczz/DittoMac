@@ -331,6 +331,8 @@ public protocol ClipStoring: AnyObject {
     func setPinned(_ id: Int64, _ pinned: Bool)
     /// 标记条目已被粘贴(原版 MarkAsPasted:更新 lastPasteDate)
     func markPasted(id: Int64, at date: Date)
+    /// 批量标记已粘贴;moveToTop = 同时移到最前(原版 Update clip order on paste),多条保持原有先后
+    func markPasted(ids: [Int64], at date: Date, moveToTop: Bool)
     /// 永不自动删除开关(原版 lDontAutoDelete;prune/clear 豁免)
     func setNoDelete(_ id: Int64, _ noDelete: Bool)
     /// 条目顺序移动(原版 Clip Order:Move To Top/Up/Down/Last)

@@ -10,13 +10,16 @@ final class ClipListViewController: NSViewController {
     var onPasteDontReorder: (([ClipItem]) -> Void)?
     var onShowProperties: ((ClipItem) -> Void)?
     var onSelectionChange: (() -> Void)?
-    var onTypeAhead: ((Character) -> Void)?
+    /// 列表打字:原始按键事件转给搜索框(字符先取出再塞会绕过输入法)
+    var onTypeAhead: ((NSEvent) -> Void)?
+    /// N/P:完整描述浮窗开着时切到下/上一条;没开返回 false,按普通打字处理
+    var onStepDescription: ((Int) -> Bool)?
     /// 悬停条目(供面板显示左侧完整内容浮窗)
     var onHoverRow: ((ClipItem?, NSRect) -> Void)?
     /// 多选图片合成粘贴(面板注入)
     var onComposeImagesPaste: (([ClipItem], Bool) -> Void)?
     /// 特殊粘贴:面板注入(需要先变换再走粘贴流程)
-    var onTransformedPaste: ((ClipItem, SpecialPaste.Transform) -> Void)?
+    var onTransformedPaste: (([ClipItem], SpecialPaste.Transform) -> Void)?
     /// 进入组(面板切换 currentParentID;原版回车/双击进组)
     var onEnterGroup: ((Int64) -> Void)?
     /// 返回父组(原版 Backspace 到上级)
@@ -37,6 +40,9 @@ final class ClipListViewController: NSViewController {
     private let store: ClipStoring
     private var tableView: DittoTableView!
     private var debounceWork: DispatchWorkItem?
+    /// 首次只取一页,滚到接近末尾再加(历史可保留上千条,一次全取会拖慢打开)
+    private static let pageSize = 500
+    private var loadLimit = pageSize
     private let emptyLabel = NSTextField(labelWithString: "")
     /// 图片缩略图缓存(可见行按需加载)
     private let thumbCache = NSCache<NSNumber, NSImage>()
@@ -113,7 +119,7 @@ final class ClipListViewController: NSViewController {
         table.usesAlternatingRowBackgroundColors = true    // 原生交替行(系统色,自动深浅色)
         table.selectionHighlightStyle = .regular
         table.target = self
-        table.doubleAction = #selector(pasteSelected)
+        table.doubleAction = #selector(activateSelection)
         table.dataSource = self
         table.delegate = self
         table.autoresizingMask = [.width]
@@ -146,7 +152,19 @@ final class ClipListViewController: NSViewController {
             emptyLabel.centerXAnchor.constraint(equalTo: scrollView.contentView.centerXAnchor),
             emptyLabel.centerYAnchor.constraint(equalTo: scrollView.contentView.centerYAnchor),
         ])
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(listDidScroll),
+                                               name: NSView.boundsDidChangeNotification,
+                                               object: scrollView.contentView)
         view = scrollView
+    }
+
+    @objc private func listDidScroll() {
+        onHoverRow?(nil, .zero)   // 行已移位,悬停浮窗不再对应鼠标所在行
+        guard items.count >= loadLimit,
+              NSMaxRange(tableView.rows(in: tableView.visibleRect)) >= items.count - 50 else { return }
+        loadLimit += Self.pageSize
+        performReload(selectFirst: false, keepIDs: selectedIDs())
     }
 
     // MARK: - 数据
@@ -154,6 +172,7 @@ final class ClipListViewController: NSViewController {
     func reload(query: String?) {
         currentQuery = (query ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         debounceWork?.cancel()
+        loadLimit = Self.pageSize
         performReload(selectFirst: true)
     }
 
@@ -185,7 +204,7 @@ final class ClipListViewController: NSViewController {
         items = store.list(parentID: parentID,
                            includeGroupClips: DittoSettings.includeGroupClips(),
                            query: currentQuery.isEmpty ? nil : currentQuery,
-                           limit: 500,
+                           limit: loadLimit,
                            scope: DittoSettings.searchScope(),
                            method: DittoSettings.searchMethod())
         tableView.rowHeight = Self.rowHeight
@@ -213,6 +232,7 @@ final class ClipListViewController: NSViewController {
     func refreshSelectionColors() {
         tableView.enumerateAvailableRowViews { [weak self] _, row in
             guard row >= 0 else { return }
+            self?.tableView.rowView(atRow: row, makeIfNecessary: false)?.isEmphasized = false   // 按面板焦点重算
             self?.tableView.view(atColumn: 0, row: row, makeIfNecessary: false)?.needsDisplay = true
         }
     }
@@ -263,6 +283,12 @@ final class ClipListViewController: NSViewController {
         onPaste?(selected)
     }
 
+    /// 回车/双击:组行进入该组,条目行粘贴
+    @objc func activateSelection() {
+        if let group = selectedItem(), group.isGroup { onEnterGroup?(group.id) }
+        else { pasteSelection() }
+    }
+
     @discardableResult
     func deleteSelection() -> Bool {
         // 组行不走 Delete/Backspace 直删(删组=子项归位,须走"删除组"菜单确认)
@@ -299,8 +325,7 @@ final class ClipListViewController: NSViewController {
     /// Ctrl+C / 菜单:把选中条目写回剪贴板(原版 COPY_SELECTED)
     @discardableResult
     func copySelection() -> Bool {
-        let selected = selectedClips()
-        guard let first = selected.first, let payload = store.payload(id: first.id) else { return false }
+        guard let payload = SpecialPaste.combine(selectedClips().compactMap { store.payload(id: $0.id) }) else { return false }
         PasteBack.write(payload, monitor: ClipboardMonitor.shared)
         return true
     }
@@ -326,12 +351,10 @@ final class ClipListViewController: NSViewController {
     }
 
     /// 注册表命令执行(键码随行:deleteSelected 需要区分 Backspace 的组内语义)
-    private func executePanelCommand(_ command: PanelCommand, keyCode: UInt16) {
+    func executePanelCommand(_ command: PanelCommand, keyCode: UInt16) {
         switch command {
         case .pasteSelected:
-            // 组行回车 = 进入组(不粘贴)—— 原有上下文语义保留
-            if let group = selectedItem(), group.isGroup { onEnterGroup?(group.id) }
-            else { pasteSelection() }
+            activateSelection()
         case .pastePlain:
             onPastePlainText?(selectedClips())
         case .properties:
@@ -448,8 +471,7 @@ final class ClipListViewController: NSViewController {
         case 36, 76:                                     // Enter
             if altOnly { _ = showPropertiesForSelected() }
             else if shiftOnly { onPastePlainText?(selectedClips()) }
-            else if let group = selectedItem(), group.isGroup { onEnterGroup?(group.id) }   // 组行回车=进入(不粘贴)
-            else { pasteSelection() }
+            else { activateSelection() }
         case 51:                                         // Backspace:组内=返回父组,顶层=删条目
             if noMods, parentID != -1 { onGoToParent?() }
             else if noMods { _ = deleteSelection() }
@@ -480,22 +502,21 @@ final class ClipListViewController: NSViewController {
         case 116: movePage(-1)                           // PgUp
         case 121: movePage(+1)                           // PgDn
         case 125:                                        // ↓
-            if shiftOnly, let anchor = anchorRow() { extendFrom(anchor, to: (tableView.selectedRow)+1) }
-            else { moveSelection(+1) }
+            if shiftOnly { superKey(event) } else { moveSelection(+1) }   // ⇧ 扩选用表格原生行为(带锚点)
         case 126:                                        // ↑
-            moveSelection(-1)
+            if shiftOnly { superKey(event) } else { moveSelection(-1) }
         case 99:                                         // F3 查看完整描述
             AppDelegate.shared?.panelToggleDescTooltip()
         case 96:                                         // F5 刷新
             refreshKeepingSelection()
         case 49:                                         // Ctrl+Space 常驻置顶(⌘Space 被 Spotlight 占用,用 ⌃Space)
             if plainMods == .control { AppDelegate.shared?.panelTogglePersistent() } else { forwardChar(event) }
-        case 1:                                          // Ctrl+A 全选
+        case 0:                                          // Ctrl+A 全选
             if ctrlOnly { tableView.selectAll(nil) } else { forwardChar(event) }
-        case 45:                                         // N 下一个完整描述(F3 浮窗)
-            if noMods { moveSelection(+1); AppDelegate.shared?.panelToggleDescTooltip() } else { forwardChar(event) }
-        case 35:                                         // P:上一个完整描述(原版 Accels)
-            if noMods { moveSelection(-1); AppDelegate.shared?.panelToggleDescTooltip() } else { forwardChar(event) }
+        case 45:                                         // N 下一个完整描述(仅 F3 浮窗开着时,否则是打字)
+            if !noMods || onStepDescription?(+1) != true { forwardChar(event) }
+        case 35:                                         // P 上一个完整描述(原版 DoActionPrevDescription)
+            if !noMods || onStepDescription?(-1) != true { forwardChar(event) }
         case 18, 19, 20, 21, 23, 22, 25, 28, 26, 29:     // Ctrl+1..0 粘贴第 1-10 条
             if ctrlOnly {
                 let digit = Self.ctrlDigitIndex[event.keyCode]
@@ -504,11 +525,7 @@ final class ClipListViewController: NSViewController {
                 forwardChar(event)
             }
         default:
-            if noMods, let chars = event.characters, let ch = chars.first, ch.isPrintable {
-                onTypeAhead?(ch)                          // 列表打字直接进搜索框(含空格,原版)
-            } else {
-                superKey(event)
-            }
+            forwardChar(event)                           // 列表打字直接进搜索框(含空格,原版)
         }
     }
 
@@ -528,10 +545,6 @@ final class ClipListViewController: NSViewController {
         let rows = clipRows
         guard ordinal >= 0, ordinal < rows.count else { return }
         onPaste?([items[rows[ordinal]]])
-    }
-
-    private func anchorRow() -> Int? {
-        tableView.selectedRowIndexes.first
     }
 
     private func extendSelection(to row: Int) {
@@ -554,11 +567,14 @@ final class ClipListViewController: NSViewController {
         tableView.scrollRowToVisible(row)
     }
 
-    private func movePage(_ delta: Int) {
-        let visible = max(1, Int(tableView.bounds.height / max(tableView.rowHeight, 1)) - 1)
+    func movePage(_ delta: Int) {
+        // 一页 = 可视区行数(表格自身的 bounds 是全部行的高度);越界停在首/末行
+        let visible = max(1, tableView.rows(in: tableView.visibleRect).length - 1)
         let current = tableView.selectedRow < 0 ? 0 : tableView.selectedRow
-        selectOnly(current + delta * visible)
+        selectOnly(min(max(current + delta * visible, 0), items.count - 1))
     }
+
+    func moveToEdge(last: Bool) { selectOnly(last ? items.count - 1 : 0) }
 
     private func showPropertiesForSelected() -> Bool {
         guard let item = selectedItem() else { return false }
@@ -567,8 +583,12 @@ final class ClipListViewController: NSViewController {
     }
 
     private func forwardChar(_ event: NSEvent) {
-        if let chars = event.characters, let ch = chars.first, ch.isPrintable {
-            onTypeAhead?(ch)
+        // ⇧/⌥ 也在打字(大写、符号);带 ⌘/⌃ 的是快捷键
+        if event.modifierFlags.isDisjoint(with: [.command, .control]),
+           let ch = event.characters?.first, ch.isPrintable {
+            onTypeAhead?(event)
+        } else {
+            superKey(event)
         }
     }
 
@@ -722,7 +742,8 @@ final class ClipListViewController: NSViewController {
 
     private func contextMenu(forRow row: Int) -> NSMenu? {
         guard row >= 0, row < items.count else { return nil }
-        if tableView.selectedRowIndexes.count <= 1 {
+        // 右键点在选区外 = 改选该行;否则菜单(含删除)会作用在别的条目上
+        if !tableView.selectedRowIndexes.contains(row) {
             selectOnly(row)
         }
         let item = selectedItem()
@@ -812,10 +833,10 @@ final class ClipListViewController: NSViewController {
 
         let order = NSMenuItem(title: L10n.menuClipOrder, action: nil, keyEquivalent: "")
         let orderMenu = NSMenu()
-        orderMenu.addItem(withTitle: "Move To Top", action: #selector(menuMoveTop), target: self)
-        orderMenu.addItem(withTitle: "Move Up", action: #selector(menuMoveUp), target: self)
-        orderMenu.addItem(withTitle: "Move Down", action: #selector(menuMoveDown), target: self)
-        orderMenu.addItem(withTitle: "Move To Last", action: #selector(menuMoveLast), target: self)
+        orderMenu.addItem(withTitle: L10n.t("移到顶部", "Move To Top"), action: #selector(menuMoveTop), target: self)
+        orderMenu.addItem(withTitle: L10n.t("上移", "Move Up"), action: #selector(menuMoveUp), target: self)
+        orderMenu.addItem(withTitle: L10n.t("下移", "Move Down"), action: #selector(menuMoveDown), target: self)
+        orderMenu.addItem(withTitle: L10n.t("移到底部", "Move To Last"), action: #selector(menuMoveLast), target: self)
         orderMenu.addItem(.separator())
         // 置顶(Sticky)子菜单(原版 Sticky Clips:首位/末位/替换首位/取消)
         let sticky = NSMenuItem(title: L10n.menuStickySubmenu, action: nil, keyEquivalent: "")
@@ -849,7 +870,7 @@ final class ClipListViewController: NSViewController {
         qrItem.isEnabled = firstSelectedClipText() != nil
         exMenu.addItem(qrItem)
         exMenu.addItem(withTitle: L10n.menuExportText, action: #selector(menuExportText), target: self)
-        let exportImg = NSMenuItem(title: "Export to Image File(s)", action: #selector(menuExportImage), keyEquivalent: "")
+        let exportImg = NSMenuItem(title: L10n.t("导出为图片文件", "Export to Image File(s)"), action: #selector(menuExportImage), keyEquivalent: "")
         exportImg.target = self
         exportImg.isEnabled = selectedItem()?.kind == .image
         exMenu.addItem(exportImg)
@@ -976,9 +997,7 @@ final class ClipListViewController: NSViewController {
     }
 
     private func pasteTransformed(_ t: SpecialPaste.Transform) {
-        let selected = selectedItems()
-        guard let first = selected.first else { return }
-        onTransformedPaste?(first, t)
+        onTransformedPaste?(selectedClips(), t)
     }
 
     @objc private func menuUpper() { pasteTransformed(.upperCase) }
@@ -1107,6 +1126,7 @@ final class ClipListViewController: NSViewController {
 
     @objc private func menuExportText() {
         guard let item = selectedItem() else { return }
+        NSApp.activate(ignoringOtherApps: true)
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "clip-\(item.id).txt"
         panel.begin { response in
@@ -1119,6 +1139,7 @@ final class ClipListViewController: NSViewController {
     @objc private func menuExportImage() {
         guard let item = selectedItem(), item.kind == .image,
               let data = store.payload(id: item.id)?.imageData else { return }
+        NSApp.activate(ignoringOtherApps: true)
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
         panel.nameFieldStringValue = "clip-\(item.id).png"
@@ -1129,6 +1150,7 @@ final class ClipListViewController: NSViewController {
     }
 
     @objc private func menuImportClips() {
+        NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
@@ -1141,10 +1163,6 @@ final class ClipListViewController: NSViewController {
             }
             self.refreshKeepingSelection()
         }
-    }
-
-    @objc private func pasteSelected() {
-        pasteSelection()
     }
 
     // MARK: - 二维码 / Google 翻译 / 打包条目(原版 View as QRCode、Export to
@@ -1222,6 +1240,8 @@ extension ClipListViewController: NSTableViewDataSource {
 
 extension ClipListViewController: NSTableViewDelegate {
 
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { ClipRowView() }
+
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard row >= 0, row < items.count else { return nil }
         let cell: ClipCellView
@@ -1249,6 +1269,20 @@ extension ClipListViewController: NSTableViewDelegate {
 }
 
 // MARK: - 表格(键处理 + 右键 + 悬停跟踪)
+
+/// 焦点在搜索框时系统会把选中行降为浅灰底,而回车粘贴的正是这一行:
+/// 面板有焦点就保持高亮(底色与 ClipCellView 的白字同一口径)
+final class ClipRowView: NSTableRowView {
+    override var isEmphasized: Bool {
+        get { super.isEmphasized }
+        set { super.isEmphasized = newValue || window?.isKeyWindow == true }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        isEmphasized = false   // 按面板焦点重算
+    }
+}
 
 final class DittoTableView: NSTableView {
     var onKeyDown: ((NSEvent) -> Void)?
@@ -1363,7 +1397,7 @@ final class ClipCellView: NSView {
         // 缩略图按需加载(可见行),完成后刷新该行
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let data = store.payload(id: item.id)?.imageData,
-                  let image = NSImage(data: data) else { return }
+                  let image = Self.makeThumbnail(data) else { return }
             thumbCache.setObject(image, forKey: NSNumber(value: item.id))
             DispatchQueue.main.async {
                 guard self?.item?.id == item.id else { return }
@@ -1371,6 +1405,22 @@ final class ClipCellView: NSView {
                 self?.needsDisplay = true
             }
         }
+    }
+
+    /// 解码成行高够用的小图:NSImage(data:) 到绘制时才在主线程解码整张原图,
+    /// 大截图会让滚动卡顿
+    private static func makeThumbnail(_ data: Data) -> NSImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 480,
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return NSImage(data: data)
+        }
+        return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
     }
 
     /// RTF/HTML → 属性字符串(缓存命中或同步解析;失败返回 nil → 回落描述)
@@ -1471,10 +1521,10 @@ final class ClipCellView: NSView {
 
         // 图片条目:行高缩略图(原版 thumbnails 默认开),文本右移
         if item.kind == .image, let thumb = thumbnail {
-            let h = bounds.height - 4
-            let ratio = thumb.size.width > 0 ? h / thumb.size.height : 1
-            let w = min(max(8, thumb.size.width * ratio), 160)
-            let rect = NSRect(x: textX, y: 2, width: w, height: h)
+            // 宽图以 160 封顶时按比例降高,不压扁
+            let scale = min((bounds.height - 4) / max(thumb.size.height, 1), 160 / max(thumb.size.width, 1))
+            let w = max(8, thumb.size.width * scale), h = max(2, thumb.size.height * scale)
+            let rect = NSRect(x: textX, y: (bounds.height - h) / 2, width: w, height: h)
             NSGraphicsContext.current?.imageInterpolation = .high
             thumb.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
             textX += w + 3
@@ -1499,7 +1549,7 @@ final class ClipCellView: NSView {
         let timeStr = Fmt.relativeTime(item.createdAt)
         let timeAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 9),
-            .foregroundColor: selected ? NSColor.alternateSelectedControlTextColor : DittoTheme.timeText,
+            .foregroundColor: selected ? foreground : DittoTheme.timeText,
         ]
         let timeSize = (timeStr as NSString).size(withAttributes: timeAttrs)
         var badgeWidth: CGFloat = 0
@@ -1508,7 +1558,7 @@ final class ClipCellView: NSView {
             let badgeRect = NSRect(x: bounds.width - timeSize.width - 20, y: (bounds.height - 11) / 2,
                                    width: 11, height: 11)
             drawSymbol(badgeName, at: badgeRect.minX, size: 11,
-                       color: selected ? NSColor.alternateSelectedControlTextColor : DittoTheme.timeText)
+                       color: selected ? foreground : DittoTheme.timeText)
             badgeWidth = 15
         }
         (timeStr as NSString).draw(at: NSPoint(x: bounds.width - timeSize.width - 6,
@@ -1540,7 +1590,7 @@ final class ClipCellView: NSView {
             let second = NSAttributedString(string: desc, attributes: [
                 .font: ClipListViewController.rowFont,
                 .foregroundColor: selected
-                    ? (DittoTheme.isThemed ? foreground.withAlphaComponent(0.7) : NSColor.alternateSelectedControlTextColor)
+                    ? (DittoTheme.isThemed ? foreground.withAlphaComponent(0.7) : foreground)
                     : DittoTheme.timeText,
             ])
             let secondWidth = bounds.width - textX - 4
@@ -1614,7 +1664,10 @@ final class ClipCellView: NSView {
 }
 
 extension Character {
+    /// 可打字的字符(排除控制字符与 AppKit 功能键的私有区码位,如 F1 = U+F704)
     var isPrintable: Bool {
-        !isWhitespace || self == " "
+        guard let scalar = unicodeScalars.first,
+              scalar.value >= 0x20, !(0xF700...0xF8FF).contains(scalar.value) else { return false }
+        return !isWhitespace || self == " "
     }
 }

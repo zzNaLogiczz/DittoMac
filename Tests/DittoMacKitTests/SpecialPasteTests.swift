@@ -126,6 +126,29 @@ final class SpecialPasteTests: XCTestCase {
         XCTAssertNil(out.imageData)
     }
 
+    func testTransformDropsStaleRichRepresentations() {
+        let payload = RawClip(text: "abc", rtfData: Data([1]), htmlData: Data([2]),
+                              extraFormats: [ClipFormat(type: "z.z", data: Data([3]))], appName: "x")
+        let out = SpecialPaste.apply(.upperCase, to: payload)
+        XCTAssertEqual(out.text, "ABC")
+        XCTAssertNil(out.rtfData, "旧 RTF 仍是原文,富文本应用会优先用它")
+        XCTAssertNil(out.htmlData)
+        XCTAssertTrue(out.extraFormats.isEmpty)
+        XCTAssertEqual(out.appName, "x")
+    }
+
+    func testCombine() {
+        XCTAssertNil(SpecialPaste.combine([]))
+        let rich = RawClip(text: "a", rtfData: Data([1]))
+        XCTAssertEqual(SpecialPaste.combine([rich])?.rtfData, Data([1]), "单条原样")
+        XCTAssertEqual(SpecialPaste.combine([rich, RawClip(text: "b")])?.text, "a\nb")
+        XCTAssertEqual(SpecialPaste.combine([RawClip(filePaths: ["/1"]), RawClip(filePaths: ["/2", "/3"])])?.filePaths,
+                       ["/1", "/2", "/3"], "全是文件 → 合并路径")
+        XCTAssertEqual(SpecialPaste.combine([RawClip(text: "a"), RawClip(filePaths: ["/1"]), RawClip(imageData: Data([9]))])?.text,
+                       "a\n/1", "混选:文件取路径,图片跳过")
+        XCTAssertEqual(SpecialPaste.combine([RawClip(imageData: Data([1])), RawClip(imageData: Data([2]))])?.imageData, Data([1]))
+    }
+
     func testPasteAsImageKeepsImageOnly() {
         let payload = RawClip(text: "t", imageData: Data([1, 2, 3]))
         let out = SpecialPaste.apply(.pasteAsImage, to: payload)
@@ -178,6 +201,8 @@ final class SpecialPasteTests: XCTestCase {
             ("testSlugify", { $0.testSlugify() }),
             ("testNewGuid", { $0.testNewGuid() }),
             ("testPlainTextOnlyStripsRichRepresentations", { $0.testPlainTextOnlyStripsRichRepresentations() }),
+            ("testTransformDropsStaleRichRepresentations", { $0.testTransformDropsStaleRichRepresentations() }),
+            ("testCombine", { $0.testCombine() }),
             ("testPasteAsImageKeepsImageOnly", { $0.testPasteAsImageKeepsImageOnly() }),
             ("testComposeImagesMergesMultiple", { $0.testComposeImagesMergesMultiple() }),
         ]

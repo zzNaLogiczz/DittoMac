@@ -108,7 +108,7 @@ func verifyPanelCommandPriority() {
     panel.contentView = field
     precondition(panel.makeFirstResponder(field))
     var submitted = false
-    field.onSubmit = { submitted = true }
+    panel.searchKeyHandler = { _ in submitted = true; return true }
     let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
         timestamp: 0, windowNumber: panel.windowNumber, context: nil,
         characters: ",", charactersIgnoringModifiers: ",", isARepeat: false, keyCode: 43)!

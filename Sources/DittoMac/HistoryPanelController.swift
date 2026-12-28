@@ -343,8 +343,16 @@ final class DittoPanel: NSPanel {
     /// 窗口级按键拦截(Esc);返回 true 表示已消费
     var escapeHandler: (() -> Void)?
     var forceHideHandler: (() -> Void)?
+    /// 搜索框编辑中的面板级按键(方向键、快捷键);返回 true = 已消费
+    var searchKeyHandler: ((NSEvent) -> Bool)?
 
     override var canBecomeKey: Bool { true }
+
+    /// 编辑期间按键由 field editor 接收,不经过搜索框自己的 keyDown,须在派发前拦
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, searchKeyHandler?(event) == true { return }
+        super.sendEvent(event)
+    }
 
     override func cancelOperation(_ sender: Any?) {
         escapeHandler?()
@@ -352,8 +360,10 @@ final class DittoPanel: NSPanel {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         // 关窗/强关走命令注册表(默认 closeWindow=Esc / forceClose=⇧Esc,与原实现一致;
-        // 用户重绑后此处跟随注册表)
-        if event.type == .keyDown,
+        // 用户重绑后此处跟随注册表)。输入法组词中的按键(Esc 取消、回车上屏)归输入法
+        let composing = (firstResponder as? NSTextView)?.hasMarkedText() == true
+        if event.type == .keyDown, !composing, searchKeyHandler?(event) == true { return true }
+        if event.type == .keyDown, !composing,
            let command = PanelAccels.command(
                forKeyCode: event.keyCode,
                carbonModifiers: DittoSettings.carbonMask(from: event.modifierFlags)) {
@@ -578,6 +588,10 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate, NSSear
     private var observers: [NSObjectProtocol] = []
     /// 描述浮窗(F3 / 查看完整描述,原版 tooltip 等价)
     private var descTooltip: NSPanel?
+    private var descItemID: Int64?
+    /// 最近在前台的其他应用 = 粘贴目标(弹窗会激活本应用,收起面板后要把焦点还回去)
+    private var targetApp: NSRunningApplication?
+    private var appObserver: NSObjectProtocol?
     /// 临时关闭失焦隐藏(选菜单/拖窗口期间)
     private var suspendAutoHide = false
     /// 当前所在组(-1 = 顶层;仅会话内有效,关面板即回顶层 —— 原版隐藏窗口
@@ -631,6 +645,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate, NSSear
         panel.contentView = rootView
         panel.escapeHandler = { [weak self] in self?.escapePressed() }
         panel.forceHideHandler = { [weak self] in self?.hide() }
+        panel.searchKeyHandler = { [weak self] event in self?.handleSearchKey(event) ?? false }
         rootView.caption.onClose = { [weak self] in self?.hide() }
         rootView.caption.onMinimize = { [weak self] in self?.hide() }
         rootView.caption.onRoll = { [weak self] in self?.toggleRollUp() }
@@ -643,25 +658,25 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate, NSSear
         list.onPaste = { [weak self] items in self?.paste(items: items, mode: .normal) }
         list.onPastePlainText = { [weak self] items in self?.paste(items: items, mode: .plainText) }
         list.onPasteDontReorder = { [weak self] items in self?.paste(items: items, mode: .dontReorder) }
-        list.onTransformedPaste = { [weak self] item, t in self?.paste(items: [item], mode: .transform(t)) }
+        list.onTransformedPaste = { [weak self] items, t in self?.paste(items: items, mode: .transform(t)) }
         list.onComposeImagesPaste = { [weak self] items, horizontal in
             guard let self else { return }
             let payloads = items.compactMap { self.store.payload(id: $0.id) }
             if let composed = SpecialPaste.composeImages(payloads, horizontal: horizontal) {
-                self.hide()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                    if Permissions.isAccessibilityGranted {
-                        _ = PasteBack.paste(composed, monitor: ClipboardMonitor.shared)
-                    } else {
-                        PasteBack.write(composed, monitor: ClipboardMonitor.shared)
-                        AppDelegate.shared?.promptAccessibilityForPaste()
-                    }
-                }
+                self.send(items: items, moveToTop: true) { composed }
             }
         }
         list.onShowProperties = { [weak self] item in self?.showProperties(item: item) }
-        list.onSelectionChange = { [weak self] in self?.updateCaptionSuffix() }
-        list.onTypeAhead = { [weak self] ch in self?.typeAhead(char: ch) }
+        list.onSelectionChange = { [weak self] in
+            self?.updateCaptionSuffix()
+            self?.refreshDescTooltip()
+        }
+        list.onTypeAhead = { [weak self] event in self?.typeAhead(event) }
+        list.onStepDescription = { [weak self] delta in
+            guard let self, self.descTooltip != nil else { return false }
+            self.listViewController.moveSelection(delta)   // 浮窗内容随选中变化刷新
+            return true
+        }
         list.onHoverRow = { [weak self] item, rowScreenRect in
             self?.handleHover(item: item, rowScreenRect: rowScreenRect)
         }
@@ -706,6 +721,13 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate, NSSear
             self?.applyAppearanceSettings()
         })
 
+        noteTargetApp(NSWorkspace.shared.frontmostApplication)
+        appObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            self?.noteTargetApp(note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
+        }
+
         // 启动时应用外观(主题/标题栏位置/透明度)
         applyAppearanceSettings()
     }
@@ -716,6 +738,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate, NSSear
         for token in observers {
             NotificationCenter.default.removeObserver(token)
         }
+        if let appObserver { NSWorkspace.shared.notificationCenter.removeObserver(appObserver) }
     }
 
     // MARK: - 布局(原版 §1:列表 + 底部 33px 工具行)
@@ -727,12 +750,12 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate, NSSear
         // 底部工具行:左 = 搜索历史按钮(原版文件夹钮位置,映射 ⌘↓ 历史),
         // 中 = 搜索框 @(34, 高 25),右 = 系统菜单钮 @(cx-30)
         let historyButton = NSButton(image: NSImage(systemSymbolName: "clock",
-                                                     accessibilityDescription: "搜索历史")!,
+                                                     accessibilityDescription: L10n.t("搜索历史", "Search History"))!,
                                      target: self, action: #selector(showSearchHistory))
         historyButton.bezelStyle = .regularSquare
         historyButton.isBordered = false
         let systemButton = NSButton(image: NSImage(systemSymbolName: "line.3.horizontal",
-                                                   accessibilityDescription: "系统菜单")!,
+                                                   accessibilityDescription: L10n.t("系统菜单", "System Menu"))!,
                                     target: self, action: #selector(showSystemMenu))
         systemButton.bezelStyle = .regularSquare
         systemButton.isBordered = false
@@ -766,31 +789,76 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate, NSSear
             systemButton.heightAnchor.constraint(equalToConstant: 24),
         ])
 
-        // 搜索框行为接线(原版 CSymbolEdit)
-        searchField.onArrow = { [weak self] down in
-            guard let self else { return false }
-            if down { self.listViewController.moveSelection(+1); return true }
-            return self.listViewController.moveSelection(-1)
-        }
-        searchField.onSubmit = { [weak self] in
-            guard let self else { return }
-            self.recordSearchHistory(self.searchField.stringValue)
-            // 即输即搜关闭:回车先应用查询;再按回车才粘贴(原版 Find As You Type=off 行为)
-            if !DittoSettings.findAsYouType(),
-               self.searchField.stringValue != self.lastAppliedQuery {
-                self.lastAppliedQuery = self.searchField.stringValue
-                self.listViewController.reload(query: self.searchField.stringValue)
-                return
+    }
+
+    // MARK: - 搜索框按键(原版 CSymbolEdit:焦点在搜索框时,方向键和快捷键仍作用于列表)
+
+    /// 返回 true = 已处理;false = 交给搜索框当文字编辑
+    private func handleSearchKey(_ event: NSEvent) -> Bool {
+        guard let editor = searchField.currentEditor() as? NSTextView,
+              window?.firstResponder === editor,
+              !editor.hasMarkedText() else { return false }   // 输入法组词中:方向键/回车归候选框
+        let list = listViewController
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let caretAtEnd = editor.selectedRange() == NSRange(location: (editor.string as NSString).length, length: 0)
+
+        if mods == .command, event.keyCode == 125 { showSearchHistory(); return true }   // ⌘↓ 历史
+        if mods.isEmpty {
+            switch event.keyCode {
+            case 125: flushSearch(); list.moveSelection(+1); return true     // ↓
+            case 126: flushSearch(); list.moveSelection(-1); return true     // ↑
+            case 116: flushSearch(); list.movePage(-1); return true          // PgUp
+            case 121: flushSearch(); list.movePage(+1); return true          // PgDn
+            case 115: flushSearch(); list.moveToEdge(last: false); return true   // Home
+            case 119: flushSearch(); list.moveToEdge(last: true); return true    // End
+            case 117 where caretAtEnd:                                       // Forward Delete @末尾 → 删条目
+                flushSearch()
+                _ = list.deleteSelection()
+                return true
+            default: break
             }
-            self.listViewController.pasteSelection()
         }
-        searchField.onDeleteAtEnd = { [weak self] in
-            self?.listViewController.deleteSelection() ?? false
+
+        guard let command = PanelAccels.command(
+            forKeyCode: event.keyCode,
+            carbonModifiers: DittoSettings.carbonMask(from: event.modifierFlags)) else { return false }
+        switch command {
+        case .pasteSelected:
+            submitSearch()
+            return true
+        case .deleteSelected, .selectAll:             // 编辑搜索词用
+            return false
+        case .closeWindow:
+            escapePressed()
+            return true
+        case .forceClose:
+            hide()
+            return true
+        case .copySelection where editor.selectedRange().length > 0:
+            return false
+        default:
+            // 用户绑成单个字符键的命令:在搜索框里仍是打字
+            if mods.isSubset(of: .shift), event.characters?.first?.isPrintable == true { return false }
         }
-        searchField.onCopyItem = { [weak self] in
-            self?.listViewController.copySelection() ?? false
+        flushSearch()
+        list.executePanelCommand(command, keyCode: event.keyCode)
+        return true
+    }
+
+    /// 回车:粘贴选中(组行进组)。即输即搜关闭时先应用查询,再按一次才粘贴
+    private func submitSearch() {
+        recordSearchHistory(searchField.stringValue)
+        if !DittoSettings.findAsYouType(), searchField.stringValue != lastAppliedQuery {
+            reloadList()
+            return
         }
-        searchField.onHistory = { [weak self] in self?.showSearchHistory() }
+        flushSearch()
+        listViewController.activateSelection()
+    }
+
+    /// 防抖期内就按了键:先让列表跟上搜索词,否则作用在旧结果上
+    private func flushSearch() {
+        if DittoSettings.findAsYouType(), searchField.stringValue != lastAppliedQuery { reloadList() }
     }
 
     // MARK: - 外观设置(主题 / 标题栏位置 / 透明度;原版 Quick Options 的显示项)
@@ -853,13 +921,11 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate, NSSear
     private var lastAppliedQuery = ""
 
     func controlTextDidChange(_ obj: Notification) {
+        // 清空(含点 ✕)立即恢复完整列表,不等防抖,也不受即输即搜开关影响
+        if searchField.stringValue.isEmpty { reloadList(); return }
         guard DittoSettings.findAsYouType() else { return }   // 关闭:输入不查询
         searchDebounce?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.lastAppliedQuery = self.searchField.stringValue
-            self.listViewController.reload(query: self.searchField.stringValue)
-        }
+        let work = DispatchWorkItem { [weak self] in self?.reloadList() }
         searchDebounce = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
@@ -868,6 +934,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate, NSSear
 
     /// 统一的列表刷新入口:先把当前组同步给列表再查询
     private func reloadList() {
+        searchDebounce?.cancel()
         listViewController.parentID = currentParentID
         lastAppliedQuery = searchField.stringValue
         listViewController.reload(query: searchField.stringValue)
@@ -901,6 +968,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate, NSSear
     func show() {
         guard let panel = window else { return }
         cancelPendingAutoHide()
+        noteTargetApp(NSWorkspace.shared.frontmostApplication)
         reloadList()
         positionWindow(panel)
         panel.makeKeyAndOrderFront(nil)
@@ -947,9 +1015,11 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate, NSSear
         currentParentID = -1
         if !searchField.stringValue.isEmpty {
             searchField.stringValue = ""
-            listViewController.reload(query: "")
+            reloadList()
         }
         window?.orderOut(nil)
+        // 还开着设置/属性等窗口时用户仍在本应用里,不抢走焦点
+        if !NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) { returnFocusToTarget() }
         onHidden?()
         // 面板离屏 = 非全局组热键停用
         AppDelegate.shared?.panelVisibilityChanged()
@@ -1040,7 +1110,8 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate, NSSear
     /// 切 *TopMost 变体(上游 CaptionLeftTopMost/BorderTopMost)
     func togglePersistent() {
         isPersistent.toggle()
-        window?.level = isPersistent ? .statusBar : .floating
+        // 高于其他浮动窗口,但低于模态弹窗:否则删除确认会被压在面板下面
+        window?.level = isPersistent ? NSWindow.Level(NSWindow.Level.modalPanel.rawValue - 1) : .floating
         rootView.caption.isTopMost = isPersistent
         updateCaptionSuffix()
     }
@@ -1085,7 +1156,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate, NSSear
             menu.addItem(item)
         }
         if !menu.items.isEmpty { menu.addItem(.separator()) }
-        let clear = NSMenuItem(title: "Clear List", action: #selector(clearSearchHistory), keyEquivalent: "")
+        let clear = NSMenuItem(title: L10n.t("清空列表", "Clear List"), action: #selector(clearSearchHistory), keyEquivalent: "")
         clear.target = self
         menu.addItem(clear)
         let btn = searchField.superview
@@ -1119,7 +1190,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate, NSSear
             closeDescTooltip()
         } else if !searchField.stringValue.isEmpty {
             searchField.stringValue = ""
-            listViewController.reload(query: "")
+            reloadList()
         } else {
             hide()
         }
@@ -1226,10 +1297,13 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate, NSSear
 
     // MARK: - 列表打字转发 / 焦点(原版:列表打字直接进搜索框)
 
-    private func typeAhead(char: Character) {
+    /// 焦点切到搜索框、光标放到末尾,再把原始按键交给输入框:输入法从第一个字母就能组词,
+    /// 后续按键也不会把它当全选内容替换掉
+    private func typeAhead(_ event: NSEvent) {
         window?.makeFirstResponder(searchField)
-        searchField.stringValue.append(char)
-        listViewController.reload(query: searchField.stringValue)
+        guard let editor = searchField.currentEditor() else { return }
+        editor.selectedRange = NSRange(location: (editor.string as NSString).length, length: 0)
+        editor.keyDown(with: event)
     }
 
     // MARK: - 粘贴流程(原版 DoPaste:写板 → 激活目标 → 隐藏;标记 lastPasteDate)
@@ -1242,28 +1316,34 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate, NSSear
     }
 
     private func paste(items: [ClipItem], mode: PasteMode) {
-        guard !items.isEmpty else { return }
-        hide()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-            guard let self else { return }
-            let payloads = items.compactMap { self.store.payload(id: $0.id) }
-            guard !payloads.isEmpty else { return }
-            var payload = payloads[0]
-            if payloads.count > 1 {
-                // 多选:全部为文本时按顺序拼接(原版多选聚合粘贴,分隔 \r\n)
-                if payloads.allSatisfy({ $0.imageData == nil && ($0.filePaths ?? []).isEmpty }) {
-                    let joined = payloads.compactMap(\.text).joined(separator: "\r\n")
-                    payload = RawClip(text: joined)
-                }
-            }
+        send(items: items, moveToTop: mode != .dontReorder) { [store] in
+            guard let payload = SpecialPaste.combine(items.compactMap { store.payload(id: $0.id) }) else { return nil }
             switch mode {
-            case .normal: break
-            case .plainText:
-                payload = SpecialPaste.apply(.plainTextOnly, to: payload)
-            case .transform(let t):
-                payload = SpecialPaste.apply(t, to: payload)
-            case .dontReorder: break
+            case .normal, .dontReorder: return payload
+            case .plainText: return SpecialPaste.apply(.plainTextOnly, to: payload)
+            case .transform(let t): return SpecialPaste.apply(t, to: payload)
             }
+        }
+    }
+
+    /// 让出焦点 → 写剪贴板并发 ⌘V → 标记已粘贴并移到最前(原版 MarkAsPasted;
+    /// "不改剪贴顺序"只标记不移动)
+    private func send(items: [ClipItem], moveToTop: Bool, payload makePayload: @escaping () -> RawClip?) {
+        guard !items.isEmpty else { return }
+        let reappear = isPersistent
+        if reappear {
+            // 常驻置顶:⌘V 会发给 key window,面板先离屏让位,粘贴后放回原处
+            closeDescTooltip()
+            closeHoverTip()
+            window?.orderOut(nil)
+        } else {
+            hide()
+        }
+        returnFocusToTarget()
+        afterFocusReturns { [weak self] in
+            guard let self else { return }
+            defer { if reappear { self.reappearAfterPaste() } }
+            guard let payload = makePayload() else { return }
             if !Permissions.isAccessibilityGranted {
                 // 未授权:内容仍在剪贴板可手动 ⌘V,同时明确引导授权(不再静默)
                 PasteBack.write(payload, monitor: ClipboardMonitor.shared)
@@ -1271,14 +1351,44 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate, NSSear
             } else {
                 _ = PasteBack.paste(payload, monitor: ClipboardMonitor.shared)
             }
-            if mode != .dontReorder {
-                let now = Date()
-                // 粘贴计数(原版 TotalPasteCount):每次 markPasted 累加
-                for item in items {
-                    self.store.markPasted(id: item.id, at: now)
-                    UsageStats.shared.notePaste()
-                }
+            self.store.markPasted(ids: items.map(\.id), at: Date(), moveToTop: moveToTop)
+            for _ in items { UsageStats.shared.notePaste() }   // 粘贴计数(原版 TotalPasteCount)
+        }
+    }
+
+    private func reappearAfterPaste() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            guard let self, self.isPersistent, !self.isOnScreen else { return }
+            self.refreshList()
+            self.window?.orderFrontRegardless()   // 只回到屏上,不抢焦点
+        }
+    }
+
+    private func noteTargetApp(_ app: NSRunningApplication?) {
+        guard let app, app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+        targetApp = app
+    }
+
+    /// 确认框、属性窗等会激活本应用,收起面板后系统不会自动切回原应用:不主动交还,
+    /// ⌘V 会发给自己,用户也得再点一次原窗口才能继续打字
+    private func returnFocusToTarget() {
+        guard NSApp.isActive, let target = targetApp, !target.isTerminated else { return }
+        if #available(macOS 14.0, *) {
+            NSApp.yieldActivation(to: target)
+            target.activate()
+        } else {
+            target.activate(options: .activateIgnoringOtherApps)
+        }
+    }
+
+    /// 平时本应用不激活,80ms 足够面板让出 key window;激活过则等原应用真正回到前台(最多 0.6s)
+    private func afterFocusReturns(deadline: Date = Date().addingTimeInterval(0.6), _ work: @escaping () -> Void) {
+        if NSApp.isActive, Date() < deadline {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in
+                self?.afterFocusReturns(deadline: deadline, work)
             }
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
         }
     }
 
@@ -1313,7 +1423,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate, NSSear
 
     private func handleHover(item: ClipItem?, rowScreenRect: NSRect) {
         hoverDebounce?.cancel()
-        guard let item else {
+        guard let item, descTooltip == nil else {   // 完整描述开着时不再叠一层悬停浮窗
             closeHoverTip()
             return
         }
@@ -1353,10 +1463,10 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate, NSSear
             ts.append(NSAttributedString(attachment: attach))
             ts.append(NSAttributedString(string: "\n"))
         }
-        var fullText = payload?.text ?? item.text ?? "(无文本内容)"
-        if fullText.isEmpty { fullText = "(空白内容)" }
+        var fullText = payload?.text ?? item.text ?? L10n.noTextPlaceholder
+        if fullText.isEmpty { fullText = L10n.propsEmpty }
         if fullText.utf8.count > 64 * 1024 {
-            fullText = String(fullText.prefix(64 * 1024)) + "\n…(已截断)"
+            fullText = String(fullText.prefix(64 * 1024)) + "\n" + L10n.t("…(已截断)", "…(truncated)")
         }
         ts.append(NSAttributedString(string: fullText, attributes: [
             .font: ClipListViewController.rowFont,   // 跟随用户选择的列表字体
@@ -1413,24 +1523,27 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate, NSSear
             tip.backgroundColor = .clear
             tip.hasShadow = true
             tip.hidesOnDeactivate = false
-            tip.level = .floating + 1
             tip.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             hoverTip = tip
         }
         guard let tip = hoverTip else { return }
         tip.contentView = wrap
+        tip.level = panel.level + 1
+        tip.setFrameOrigin(originBeside(panel, size: NSSize(width: tipWidth, height: viewHeight),
+                                        midY: rowScreenRect.midY))
+        tip.orderFront(nil)
+        hoverItemID = item.id
+    }
 
-        // 定位:面板左侧,与悬停行垂直居中;左侧放不下换右侧;上下夹取到屏内
+    /// 浮窗定位:面板左侧,纵向以 midY 居中;左侧放不下换右侧;上下夹取到屏内
+    private func originBeside(_ panel: NSWindow, size: NSSize, midY: CGFloat) -> NSPoint {
         let vf = panel.screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        var origin = NSPoint(x: panel.frame.minX - tipWidth - 8,
-                             y: rowScreenRect.midY - viewHeight / 2)
+        var origin = NSPoint(x: panel.frame.minX - size.width - 8, y: midY - size.height / 2)
         if origin.x < vf.minX + 8 {
             origin.x = panel.frame.maxX + 8
         }
-        origin.y = min(max(origin.y, vf.minY + 8), vf.maxY - viewHeight - 8)
-        tip.setFrameOrigin(origin)
-        tip.orderFront(nil)
-        hoverItemID = item.id
+        origin.y = min(max(origin.y, vf.minY + 8), vf.maxY - size.height - 8)
+        return origin
     }
 
     private func closeHoverTip() {
@@ -1478,43 +1591,56 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate, NSSear
             closeDescTooltip()
             return
         }
-        guard let item = listViewController.selectedItems().first,
-              let window = window else { return }
-        let full = store.payload(id: item.id)?.text ?? item.text ?? L10n.noTextPlaceholder
-        let meta = ClipDescription.metaLine(item: item, lastUsedAt: item.lastPasteAt, neverAutoDelete: item.noDelete)
-        let text = NSAttributedString(string: "\(meta)\n\n\(full)", attributes: [
-            .font: NSFont.systemFont(ofSize: 12),
-            .foregroundColor: NSColor.labelColor,
-        ])
+        guard !listViewController.selectedItems().isEmpty, let window = window else { return }
+        closeHoverTip()
         let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 480, height: 240))
         tv.isEditable = false
         tv.drawsBackground = true
         tv.backgroundColor = .windowBackgroundColor
-        tv.textStorage?.setAttributedString(text)
+        tv.autoresizingMask = [.width]
         let sv = NSScrollView(frame: tv.frame)
         sv.documentView = tv
         sv.hasVerticalScroller = true
-        let tip = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 240),
-                          styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        // 面板不激活应用:浮窗须同为非激活面板且关掉 hidesOnDeactivate(NSPanel 默认开),否则根本不显示
+        let tip = DittoPanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 240),
+                             styleMask: [.titled, .resizable, .nonactivatingPanel], backing: .buffered, defer: false)
+        tip.hidesOnDeactivate = false
+        tip.level = window.level + 1
+        tip.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        tip.escapeHandler = { [weak self] in self?.escapePressed() }
+        tip.forceHideHandler = { [weak self] in self?.hide() }
+        tip.delegate = self
         tip.title = L10n.descWindowTitle
         tip.contentView = sv
         tip.setFrameAutosaveName("descTooltip")
-        // 出现在选中行附近
-        if let rowRect = listViewController.screenRectOfSelectedRow(in: window) {
-            var origin = NSPoint(x: rowRect.minX + 20, y: rowRect.minY - 20)
-            origin.x = min(origin.x, window.screen?.visibleFrame.maxX ?? 1600) - 500
-            origin.y = max(origin.y, (window.screen?.visibleFrame.minY ?? 0))
-            tip.setFrameOrigin(origin)
-        } else {
-            tip.center()
-        }
-        tip.orderFront(nil)
+        let rowRect = listViewController.screenRectOfSelectedRow(in: window) ?? window.frame
+        tip.setFrameOrigin(originBeside(window, size: tip.frame.size, midY: rowRect.midY))
         descTooltip = tip
+        refreshDescTooltip()
+        tip.orderFrontRegardless()
+    }
+
+    /// 浮窗内容跟随选中条目(方向键、N/P)
+    private func refreshDescTooltip() {
+        guard let tv = (descTooltip?.contentView as? NSScrollView)?.documentView as? NSTextView,
+              let item = listViewController.selectedItems().first, item.id != descItemID else { return }
+        descItemID = item.id
+        let full = store.payload(id: item.id)?.text ?? item.text ?? L10n.noTextPlaceholder
+        let meta = ClipDescription.metaLine(item: item, lastUsedAt: item.lastPasteAt, neverAutoDelete: item.noDelete)
+        tv.textStorage?.setAttributedString(NSAttributedString(string: "\(meta)\n\n\(full)", attributes: [
+            .font: NSFont.systemFont(ofSize: 12),
+            .foregroundColor: NSColor.labelColor,
+        ]))
+        tv.scroll(.zero)
     }
 
     private func closeDescTooltip() {
-        descTooltip?.orderOut(nil)
+        guard let tip = descTooltip else { return }
+        let wasKey = tip.isKeyWindow
         descTooltip = nil
+        descItemID = nil
+        tip.orderOut(nil)
+        if wasKey, isOnScreen { window?.makeKey() }
     }
 
     // MARK: - 失焦自动隐藏 / 自动折叠(原版 OnActivate WA_INACTIVE +
@@ -1530,7 +1656,8 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate, NSSear
         pendingAutoHide?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, let panel = self.window else { return }
-            guard panel.isVisible, NSApp.keyWindow !== panel, !NSApp.isActive else { return }
+            guard panel.isVisible, NSApp.keyWindow !== panel, !NSApp.isActive,
+                  self.descTooltip?.isKeyWindow != true else { return }   // 点进完整描述浮窗不算离开
             // 原版 Auto Roll-up:开启 → 失焦折叠(保持可见);关闭 → 隐藏
             switch DittoSettings.focusLossBehavior(
                 autoRollUp: DittoSettings.defaults.bool(forKey: DittoSettings.autoRollUpKey),
@@ -1641,67 +1768,15 @@ extension HistoryPanelController: NSOutlineViewDataSource, NSOutlineViewDelegate
     }
 }
 
-// MARK: - 搜索框(原版 CSymbolEdit 行为)
+// MARK: - 搜索框(按键见 HistoryPanelController.handleSearchKey)
 
 final class PanelSearchField: NSSearchField {
-    var onArrow: ((Bool /*down*/) -> Bool)?          // ↑↓/PgUp/PgDn/End 转发列表
-    var onSubmit: (() -> Void)?                       // 回车 = 粘贴选中(FindAsYouType)
-    var onDeleteAtEnd: (() -> Bool)?                  // 光标在末尾按 Delete → 删条目
-    var onCopyItem: (() -> Bool)?                     // Ctrl+C 无字段选中 → 复制条目
-    var onHistory: (() -> Void)?                      // ⌘↓ 历史
-
     override init(frame: NSRect) {
         super.init(frame: frame)
-        target = self
-        action = #selector(submit)
-        sendsWholeSearchString = true
+        // 不设 target/action:点 ✕ 也会触发 action,接"粘贴选中"就成了一清空就粘贴
         (cell as? NSSearchFieldCell)?.searchButtonCell = nil
         centersPlaceholder = false
     }
 
     required init?(coder: NSCoder) { fatalError("不支持 XIB 创建") }
-
-    private func cursorAtEnd() -> Bool {
-        guard let editor = currentEditor() as? NSTextView else { return false }
-        let len = (editor.string as NSString).length
-        let sel = editor.selectedRange
-        return sel.location + sel.length >= len
-    }
-
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.type == .keyDown, let responder = window?.firstResponder,
-           responder === self || responder === currentEditor(),
-           PanelAccels.command(forKeyCode: event.keyCode,
-                               carbonModifiers: DittoSettings.carbonMask(from: event.modifierFlags)) == .pasteSelected {
-            onSubmit?()
-            return true
-        }
-        return super.performKeyEquivalent(with: event)
-    }
-
-    override func keyDown(with event: NSEvent) {
-        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if mods.contains(.command), event.keyCode == 125 { onHistory?(); return }   // ⌘↓ 历史(先于 ↓ 判断)
-        // 回车粘贴走命令注册表(默认 = 原下方 36/76 分支;重绑后此处跟随)
-        if PanelAccels.command(forKeyCode: event.keyCode,
-                               carbonModifiers: DittoSettings.carbonMask(from: event.modifierFlags)) == .pasteSelected {
-            onSubmit?()
-            return
-        }
-        switch event.keyCode {
-        case 125: if onArrow?(true) == true { return }          // ↓
-        case 126: if onArrow?(false) == true { return }         // ↑
-        case 36, 76: onSubmit?(); return                        // 回车 = 粘贴选中
-        case 117:                                               // Forward Delete @末尾 → 删条目
-            if cursorAtEnd(), onDeleteAtEnd?() == true { return }
-        case 115, 119, 116, 121:                                // Home/End/PgUp/PgDn 转发列表
-            if onArrow?(event.keyCode == 119 || event.keyCode == 121) == true { return }
-        default: break
-        }
-        if mods.contains(.command), event.charactersIgnoringModifiers == "c",
-           (currentEditor() as? NSTextView)?.selectedRange.length == 0, onCopyItem?() == true { return }
-        super.keyDown(with: event)
-    }
-
-    @objc private func submit() { onSubmit?() }
 }

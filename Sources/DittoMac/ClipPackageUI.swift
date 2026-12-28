@@ -15,6 +15,7 @@ enum ClipPackageUI {
     @discardableResult
     static func runExportPanel(store: ClipStoring, items: [ClipItem]) -> Bool {
         guard !items.isEmpty else { return false }
+        NSApp.activate(ignoringOtherApps: true)
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.data]
         panel.nameFieldStringValue = "ditto-clips-\(Int(Date().timeIntervalSince1970)).\(fileExtension)"
@@ -57,6 +58,7 @@ enum ClipPackageUI {
 
     /// 打开导入面板;完成回调带回成功导入条数(0 = 取消/失败,失败已弹窗)
     static func runImportPanel(store: ClipStoring, parentID: Int64, completion: ((Int) -> Void)? = nil) {
+        NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false

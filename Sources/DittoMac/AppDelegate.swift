@@ -452,8 +452,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             _ = PasteBack.paste(payload, monitor: monitor)
         }
-        store.markPasted(id: clipID, at: Date())
+        notePasted(clipID)
+    }
+
+    /// 面板外粘贴(条目热键 / Paste 动词)的收尾:标记并移到最前,与面板粘贴一致
+    private func notePasted(_ clipID: Int64) {
+        store.markPasted(ids: [clipID], at: Date(), moveToTop: true)
         stats.notePaste()   // 原版 TotalPasteCount:每次粘贴计数
+        if panelController.isOnScreen { panelController.refreshList() }
     }
 
     /// 条目热键绑定变化后的刷新入口(属性窗口/列表快速属性调用)
@@ -539,8 +545,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 PasteBack.write(payload, monitor: monitor)
                 promptAccessibilityForPaste()
             }
-            store.markPasted(id: clipID, at: Date())
-            stats.notePaste()   // 原版 TotalPasteCount:每次粘贴计数
+            notePasted(clipID)
         case .edit(let clipID):
             guard let item = store.item(id: clipID) else { return }
             _ = showClipEditor(clip: item)
@@ -1191,6 +1196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 从文件导入主题:拷入 ~/Library/Application Support/DittoMac/Themes 后选中
     @objc private func importTheme() {
+        NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -1323,6 +1329,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 启动消息(原版气泡等价):首次启动或从菜单触发
     @objc private func showStartupMessage() {
+        NSApp.activate(ignoringOtherApps: true)   // 菜单栏应用平时不激活,弹窗会落在其他窗口后面
         let alert = NSAlert()
         alert.messageText = L10n.dlgStartupTitle
         alert.informativeText = L10n.dlgStartupBody
@@ -1332,6 +1339,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 帮助(原版 Help 菜单等价):快捷键速查
     @objc private func showHelp() {
+        NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = L10n.dlgHelpTitle
         alert.informativeText = L10n.dlgHelpBody
@@ -1340,13 +1348,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 原版 Import Clip(s):文本文件逐个入库
     @objc private func importClips() {
+        NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.begin { [weak self] response in
             guard response == .OK, let self else { return }
             for url in panel.urls {
                 if let text = try? String(contentsOf: url, encoding: .utf8) {
-                    _ = self.store.insert(RawClip(text: text, appName: "导入"),
+                    _ = self.store.insert(RawClip(text: text, appName: L10n.importedAppName),
                                           maxDataBytes: Self.maxDataBytesSetting())
                 }
             }
@@ -1358,6 +1367,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 原版 Backup Database:checkpoint 后拷贝数据库文件
     @objc private func backupDatabase() {
+        NSApp.activate(ignoringOtherApps: true)
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.data]
         panel.nameFieldStringValue = "ditto-backup-\(Int(Date().timeIntervalSince1970)).sqlite"
@@ -1378,6 +1388,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 原版 Restore Database:替换库文件后重启应用
     @objc private func restoreDatabase() {
+        NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.allowedContentTypes = [.data]
@@ -1417,6 +1428,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 辅助功能权限引导(粘贴回依赖;带"不再提示")
     func showAccessibilityAlert(startup: Bool) {
+        NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = startup ? L10n.axStartupTitle : L10n.axPasteTitle

@@ -86,8 +86,8 @@ enum L10n {
     }
     static var dlgHelpTitle: String { t("DittoMac 快捷键", "DittoMac Shortcuts") }
     static var dlgHelpBody: String {
-        t("Enter 粘贴 · ⇧Enter 纯文本粘贴 · ⌥Enter 属性 · 双击 粘贴\nEsc 三级退出(浮窗→清过滤→关窗) · ⇧Esc 强制关窗\nF3 完整描述 · N/P 上下一条 · F5 刷新 · ⌥C 清过滤\n⌘C 复制选中 · ⌘A 全选 · ⌘1..0 粘贴第 1-10 条\n⌃Space 常驻置顶 · 列表打字直接搜索 · Delete 删除条目",
-          "Enter paste · ⇧Enter plain text · ⌥Enter properties · Double-click paste\nEsc 3-level dismiss (tooltip → clear filter → close) · ⇧Esc force close\nF3 full description · N/P next/prev · F5 refresh · ⌥C clear filter\n⌘C copy selected · ⌘A select all · ⌘1..0 paste items 1-10\n⌃Space always-on-top · type to search · Delete entry")
+        t("Enter 粘贴 · ⇧Enter 纯文本粘贴 · ⌥Enter 属性 · 双击 粘贴\nEsc 三级退出(浮窗→清过滤→关窗) · ⇧Esc 强制关窗\nF3 完整描述(打开时 N/P 看下/上一条) · F5 刷新 · ⌥C 清过滤\n⌘C 复制选中 · ⌘A 全选 · ⌘1..0 粘贴第 1-10 条\n⌃Space 常驻置顶 · 列表打字直接搜索 · Delete 删除条目",
+          "Enter paste · ⇧Enter plain text · ⌥Enter properties · Double-click paste\nEsc 3-level dismiss (tooltip → clear filter → close) · ⇧Esc force close\nF3 full description (N/P next/prev while open) · F5 refresh · ⌥C clear filter\n⌘C copy selected · ⌘A select all · ⌘1..0 paste items 1-10\n⌃Space always-on-top · type to search · Delete entry")
     }
     static var dlgClearTitle: String { t("清空历史?", "Clear history?") }
     static var dlgClearBody: String {
@@ -277,8 +277,8 @@ enum L10n {
     static var propsGroupHotkeyGlobal: String { t("热键全局可用", "Hot key available globally") }
     static var propsGroupHotkeyClear: String { t("清除", "Clear") }
     static var propsGroupHotkeyHint: String {
-        t("按一次打开该组;250ms 内按两次,把当前剪贴板直接存入该组。",
-          "Press once to open the group; press twice within 250 ms to save the current clipboard into it.")
+        t("按一次打开该组;500ms 内按两次,把当前剪贴板直接存入该组。",
+          "Press once to open the group; press twice within 500 ms to save the current clipboard into it.")
     }
     static var propsGroupSave: String { t("保存", "Save") }
 

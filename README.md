@@ -60,7 +60,7 @@ the app you were using and restores your previous clipboard.
 | `⌘1` … `⌘0` | Paste entries 1–10 directly |
 | `⌥Enter` | Entry properties |
 | `F3` | Show full content |
-| `N` / `P` | Next / previous entry |
+| `N` / `P` | Next / previous entry while full content is showing |
 | `⌘C` / `⌘A` | Copy selected / select all |
 | `⌥C` | Clear search filter |
 | `⌃Space` | Keep window on top |
